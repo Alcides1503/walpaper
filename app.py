@@ -74,6 +74,8 @@ def write_cfg(cfg):
 # ----------------------------------------------------------------- Win32 ----
 HWND = wintypes.HWND
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
+MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                                     ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
 
 if sys.platform == "win32":
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -116,6 +118,8 @@ if sys.platform == "win32":
     user32.SetWindowPos.argtypes = [HWND, HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                     ctypes.c_int, wintypes.UINT]
     user32.SetWindowPos.restype = wintypes.BOOL
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, MONITORENUMPROC, wintypes.LPARAM]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
     user32.RedrawWindow.argtypes = [HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
     user32.RedrawWindow.restype = wintypes.BOOL
     user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
@@ -235,6 +239,7 @@ def find_desktop_host():
             if host:
                 # garante que o WorkerW fica no fundo (atras dos icones)
                 user32.SetWindowPos(host, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_BOTTOM
+                ensure_host_covers_desktop(host)
                 return host
         time.sleep(0.3)
     raise RuntimeError("WorkerW (fundo da area de trabalho) nao encontrado")
@@ -254,21 +259,70 @@ def attach_to_desktop(widget, host):
         raise RuntimeError("Nao foi possivel encaixar o video no desktop (SetParent falhou)")
 
 
+def list_monitors():
+    """Retangulos FISICOS (x, y, largura, altura) de cada monitor, no desktop virtual.
+    O monitor principal vem primeiro."""
+    rects = []
+
+    def cb(hmon, hdc, lprc, lparam):
+        r = lprc.contents
+        rects.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        return True
+
+    c = MONITORENUMPROC(cb)
+    user32.EnumDisplayMonitors(None, None, c, 0)
+    rects.sort(key=lambda m: (m[0] != 0 or m[1] != 0, m[0], m[1]))
+    return rects
+
+
+def _host_origin(host):
+    """Origem (em coordenadas de tela) do host onde a janela e filha."""
+    if host:
+        r = wintypes.RECT()
+        if user32.GetWindowRect(host, ctypes.byref(r)) and (r.right - r.left) > 0:
+            return r.left, r.top
+    return user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+
+
+def ensure_host_covers_desktop(host):
+    """Se o host for menor que o desktop virtual (varios monitores), os filhos seriam cortados."""
+    try:
+        vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+        vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+        r = wintypes.RECT()
+        user32.GetWindowRect(host, ctypes.byref(r))
+        hw, hh = r.right - r.left, r.bottom - r.top
+        log(f"host rect: ({r.left},{r.top}) {hw}x{hh}; desktop virtual: ({vx},{vy}) {vw}x{vh}")
+        if hw >= vw and hh >= vh:
+            return
+        parent = user32.GetParent(host)
+        ox, oy = vx, vy
+        if parent:
+            pr = wintypes.RECT()
+            user32.GetWindowRect(parent, ctypes.byref(pr))
+            ox, oy = pr.left, pr.top
+        log("host menor que o desktop virtual; redimensionando")
+        # SWP_NOZORDER | SWP_NOACTIVATE
+        user32.SetWindowPos(host, None, vx - ox, vy - oy, vw, vh, 0x0004 | 0x0010)
+    except Exception:
+        log("ensure_host_covers_desktop falhou:\n" + traceback.format_exc())
+
+
 def place(widget, x, y, w, h):
     """Posiciona/mostra a janela sem esperar pelo Explorer (SWP_ASYNCWINDOWPOS evita travar)."""
     hwnd = int(widget.winId())
-    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    ox, oy = _host_origin(getattr(widget, "host", None))
     # SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
-    user32.SetWindowPos(hwnd, None, x - vx, y - vy, w, h, 0x0004 | 0x0010 | 0x0040 | 0x4000)
+    user32.SetWindowPos(hwnd, None, x - ox, y - oy, w, h, 0x0004 | 0x0010 | 0x0040 | 0x4000)
     # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
     user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
 
 
 # =============================================================== PLAYER ======
 class ScreenWallpaper(QVideoWidget):
-    def __init__(self, screen, path, muted, volume, fill, start_pos=0):
+    def __init__(self, rect, path, muted, volume, fill, start_pos=0):
         super().__init__()
-        self.screen_ref = screen
+        self._rect = rect
         self._start_pos = start_pos
         self.host = None
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
@@ -296,10 +350,6 @@ class ScreenWallpaper(QVideoWidget):
             self.player.setPosition(pos)
 
     def start(self):
-        dpr = self.screen_ref.devicePixelRatio()
-        g = self.screen_ref.geometry()
-        self._rect = (int(g.x() * dpr), int(g.y() * dpr),
-                      int(g.width() * dpr), int(g.height() * dpr))
         self.winId()  # cria o HWND SEM mostrar a janela
         try:
             self.host = find_desktop_host()
@@ -374,6 +424,7 @@ class PlayerApp:
         self.last_pos = -1
         self.stuck = 0
         self.pending = None
+        self.mon_sig = None
         self.in_fs = False
         self.fs_hits = 0
         self.nofs_hits = 0
@@ -407,8 +458,8 @@ class PlayerApp:
             return  # arquivo sendo escrito; tenta no proximo ciclo
         self.sig = sig
         self.cfg = {**DEFAULT_CFG, **cfg}
-        for w in self.wallpapers:
-            w.audio.setMuted(self.cfg["muted"])
+        for i, w in enumerate(self.wallpapers):
+            w.audio.setMuted(self.cfg["muted"] or i > 0)  # som so no primeiro monitor
             w.audio.setVolume(self.cfg["volume"] / 100)
             w.setAspectRatioMode(Qt.KeepAspectRatioByExpanding if self.cfg["fill"] else Qt.KeepAspectRatio)
 
@@ -421,10 +472,25 @@ class PlayerApp:
                 except Exception:
                     pos = 0
         self.stop_walls()
-        for sc in QApplication.screens():
-            w = ScreenWallpaper(sc, path, self.cfg["muted"], self.cfg["volume"], self.cfg["fill"], pos)
-            self.wallpapers.append(w)
-            w.start()
+        mons = list_monitors()
+        if not mons:  # alternativa: monitores segundo o Qt
+            for sc in QApplication.screens():
+                g, d = sc.geometry(), sc.devicePixelRatio()
+                mons.append((g.x(), g.y(), int(g.width() * d), int(g.height() * d)))
+        log(f"monitores: {mons}")
+        self.mon_sig = tuple(mons)
+        for i, rect in enumerate(mons):
+            w = ScreenWallpaper(rect, path, self.cfg["muted"] or i > 0, self.cfg["volume"],
+                                self.cfg["fill"], pos)
+            try:
+                w.start()
+                self.wallpapers.append(w)
+            except Exception:
+                log(f"monitor {i} {rect} falhou:\n" + traceback.format_exc())
+                w.stop()
+        if not self.wallpapers:
+            raise RuntimeError("nenhum monitor pode receber o wallpaper")
+        self.wallpapers[0].audio.setMuted(self.cfg["muted"])
         self.current = path
         self.last_pos = -1
         self.stuck = 0
@@ -581,6 +647,13 @@ class PlayerApp:
             if self.in_fs:
                 return  # em tela cheia nao mexe em nada (o video segue tocando)
             if self.n % 4 == 0:
+                try:
+                    if self.mon_sig is not None and tuple(list_monitors()) != self.mon_sig:
+                        log("monitores mudaram; recriando")
+                        self.rebuild()
+                        return
+                except Exception:
+                    pass
                 self.fix_all(force=False)
         except Exception:
             log("ERRO no player:\n" + traceback.format_exc())
