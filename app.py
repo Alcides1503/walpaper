@@ -39,7 +39,9 @@ HEARTBEAT = DATA_DIR / "heartbeat.txt"
 LOGFILE = DATA_DIR / "log.txt"
 
 DEFAULT_CFG = {"current": None, "active": False, "muted": True, "volume": 50,
-               "fill": True, "autopause": False}
+               "fill": True, "autopause": False,
+               "monitors": {},          # monitor -> video proprio ("" = desligado)
+               "audio_monitor": None}   # monitor de onde sai o som
 
 
 # ------------------------------------------------------------ utilidades ----
@@ -259,20 +261,50 @@ def attach_to_desktop(widget, host):
         raise RuntimeError("Nao foi possivel encaixar o video no desktop (SetParent falhou)")
 
 
-def list_monitors():
-    """Retangulos FISICOS (x, y, largura, altura) de cada monitor, no desktop virtual.
-    O monitor principal vem primeiro."""
-    rects = []
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32)]
+
+
+def list_monitors_info():
+    """Lista de monitores: [{'key', 'rect': (x, y, w, h) em pixels FISICOS, 'primary'}].
+    O principal vem primeiro. 'key' (ex.: \\\\.\\DISPLAY1) identifica o monitor na configuracao."""
+    out = []
 
     def cb(hmon, hdc, lprc, lparam):
-        r = lprc.contents
-        rects.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        mi = MONITORINFOEXW()
+        mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcMonitor
+            out.append({"key": mi.szDevice,
+                        "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                        "primary": bool(mi.dwFlags & 1)})
         return True
 
     c = MONITORENUMPROC(cb)
     user32.EnumDisplayMonitors(None, None, c, 0)
-    rects.sort(key=lambda m: (m[0] != 0 or m[1] != 0, m[0], m[1]))
-    return rects
+    if not out:  # alternativa: monitores segundo o Qt
+        for i, sc in enumerate(QApplication.screens()):
+            g, d = sc.geometry(), sc.devicePixelRatio()
+            out.append({"key": f"qt{i}", "rect": (g.x(), g.y(), int(g.width() * d), int(g.height() * d)),
+                        "primary": i == 0})
+    out.sort(key=lambda m: (not m["primary"], m["rect"][0], m["rect"][1]))
+    return out
+
+
+def monitor_label(m, idx):
+    w, h = m["rect"][2], m["rect"][3]
+    return f"Monitor {idx + 1}{' (principal)' if m['primary'] else ''} - {w}x{h}"
+
+
+def effective_video(cfg, key):
+    """Video que o monitor 'key' deve tocar (None = desligado).
+    Monitor sem escolha propria usa o video padrao ('current')."""
+    v = (cfg.get("monitors") or {}).get(key, "__padrao__")
+    if v == "__padrao__":
+        v = cfg.get("current")
+    return v or None
 
 
 def _host_origin(host):
@@ -292,18 +324,16 @@ def ensure_host_covers_desktop(host):
         r = wintypes.RECT()
         user32.GetWindowRect(host, ctypes.byref(r))
         hw, hh = r.right - r.left, r.bottom - r.top
-        log(f"host rect: ({r.left},{r.top}) {hw}x{hh}; desktop virtual: ({vx},{vy}) {vw}x{vh}")
         if hw >= vw and hh >= vh:
             return
+        log(f"host rect: ({r.left},{r.top}) {hw}x{hh}; desktop virtual: ({vx},{vy}) {vw}x{vh}; redimensionando")
         parent = user32.GetParent(host)
         ox, oy = vx, vy
         if parent:
             pr = wintypes.RECT()
             user32.GetWindowRect(parent, ctypes.byref(pr))
             ox, oy = pr.left, pr.top
-        log("host menor que o desktop virtual; redimensionando")
-        # SWP_NOZORDER | SWP_NOACTIVATE
-        user32.SetWindowPos(host, None, vx - ox, vy - oy, vw, vh, 0x0004 | 0x0010)
+        user32.SetWindowPos(host, None, vx - ox, vy - oy, vw, vh, 0x0004 | 0x0010)  # NOZORDER|NOACTIVATE
     except Exception:
         log("ensure_host_covers_desktop falhou:\n" + traceback.format_exc())
 
@@ -320,10 +350,15 @@ def place(widget, x, y, w, h):
 
 # =============================================================== PLAYER ======
 class ScreenWallpaper(QVideoWidget):
-    def __init__(self, rect, path, muted, volume, fill, start_pos=0):
+    """Uma janela de video encaixada no desktop, cobrindo UM monitor."""
+
+    def __init__(self, key, rect, path, muted, volume, fill, start_pos=0):
         super().__init__()
-        self._rect = rect
+        self.key = key
+        self.mon_rect = rect
+        self.path = path
         self._start_pos = start_pos
+        self._loop_guard = False
         self.host = None
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_NativeWindow, True)
@@ -339,6 +374,7 @@ class ScreenWallpaper(QVideoWidget):
         self.player.setVideoOutput(self)
         self.player.setLoops(QMediaPlayer.Loops.Infinite)
         self.player.errorOccurred.connect(lambda e, msg: log(f"erro player: {e} {msg}"))
+        self.player.positionChanged.connect(self._loop_check)
         if start_pos > 0:
             self.player.mediaStatusChanged.connect(self._seek_once)
         self.player.setSource(QUrl.fromLocalFile(str(path)))
@@ -349,6 +385,32 @@ class ScreenWallpaper(QVideoWidget):
             pos, self._start_pos = self._start_pos, 0
             self.player.setPosition(pos)
 
+    def _loop_check(self, pos):
+        """Volta ao inicio um instante ANTES do fim: evita o 'pisco' da reinicializacao no fim do video."""
+        if self._loop_guard:
+            return
+        d = self.player.duration()
+        if d > 2000 and pos >= d - 250 and \
+                self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._loop_guard = True
+            self.player.setPosition(0)
+            QTimer.singleShot(1500, self._unguard)
+
+    def _unguard(self):
+        self._loop_guard = False
+
+    def set_video(self, path):
+        """Troca o video SEM destruir a janela."""
+        self.path = path
+        self._start_pos = 0
+        self._loop_guard = False
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.player.play()
+
+    def move_to(self, rect):
+        self.mon_rect = rect
+        place(self, *rect)
+
     def start(self):
         self.winId()  # cria o HWND SEM mostrar a janela
         try:
@@ -358,7 +420,7 @@ class ScreenWallpaper(QVideoWidget):
             self.hide()
             raise
         self.show()
-        place(self, *self._rect)
+        place(self, *self.mon_rect)
         self.player.play()
         for ms in (100, 400, 1200):
             QTimer.singleShot(ms, self._reapply)
@@ -371,14 +433,14 @@ class ScreenWallpaper(QVideoWidget):
         except Exception:
             self.hide()
             raise
-        place(self, *self._rect)
+        place(self, *self.mon_rect)
         self.player.setVideoOutput(None)
         self.player.setVideoOutput(self)  # renova a superficie de video
         self.player.play()
 
     def _reapply(self):
         try:
-            place(self, *self._rect)
+            place(self, *self.mon_rect)
         except Exception:
             pass
 
@@ -410,34 +472,39 @@ class ScreenWallpaper(QVideoWidget):
 
 
 class PlayerApp:
-    """Roda no processo player: obedece o config.json e se auto-repara."""
+    """Roda no processo player: obedece o config.json e se auto-repara.
+    Uma janela por monitor; as janelas sao REAPROVEITADAS (destruir/recriar janelas filhas
+    do Explorer era o que travava o player)."""
 
     def __init__(self, parent_pid):
         self.parent_pid = parent_pid
         self.wallpapers = []
         self.cfg = read_cfg()
         self.sig = None
-        self.current = None
+        self.cfg_dirty = True
         self.paused = False
-        self.was_fs = False
-        self.rebuilds = []
-        self.last_pos = -1
+        self.saved_pos = {}
+        self.hard_times = []
+        self.freezes = []
+        self.last_p = -1
         self.stuck = 0
-        self.pending = None
+        self.pending = False
+        self.retry_at = 0.0
+        self.fail_count = 0
         self.mon_sig = None
+        self.last_sync_try = 0.0
         self.in_fs = False
         self.fs_hits = 0
         self.nofs_hits = 0
         self.fs_since = 0.0
         self.last_tick = 0.0
-        self.retry_at = 0
-        self.fail_count = 0
         self.n = 0
         self.timer = QTimer()
         self.timer.timeout.connect(self.tick)
         self.timer.start(500)
         self.tick()
 
+    # ---- config / audio
     def heartbeat(self):
         try:
             HEARTBEAT.write_text(f"{os.getpid()} {time.time()}", "utf-8")
@@ -458,64 +525,95 @@ class PlayerApp:
             return  # arquivo sendo escrito; tenta no proximo ciclo
         self.sig = sig
         self.cfg = {**DEFAULT_CFG, **cfg}
-        for i, w in enumerate(self.wallpapers):
-            w.audio.setMuted(self.cfg["muted"] or i > 0)  # som so no primeiro monitor
-            w.audio.setVolume(self.cfg["volume"] / 100)
+        self.cfg_dirty = True
+        for w in self.wallpapers:
             w.setAspectRatioMode(Qt.KeepAspectRatioByExpanding if self.cfg["fill"] else Qt.KeepAspectRatio)
+        self.apply_audio()
 
-    def build(self, path, keep_position=False, pos=None):
-        if pos is None:
-            pos = 0
-            if keep_position and self.wallpapers:
-                try:
-                    pos = int(self.wallpapers[0].player.position())
-                except Exception:
-                    pos = 0
-        self.stop_walls()
-        mons = list_monitors()
-        if not mons:  # alternativa: monitores segundo o Qt
-            for sc in QApplication.screens():
-                g, d = sc.geometry(), sc.devicePixelRatio()
-                mons.append((g.x(), g.y(), int(g.width() * d), int(g.height() * d)))
-        log(f"monitores: {mons}")
-        self.mon_sig = tuple(mons)
-        for i, rect in enumerate(mons):
-            w = ScreenWallpaper(rect, path, self.cfg["muted"] or i > 0, self.cfg["volume"],
-                                self.cfg["fill"], pos)
-            try:
-                w.start()
-                self.wallpapers.append(w)
-            except Exception:
-                log(f"monitor {i} {rect} falhou:\n" + traceback.format_exc())
+    def apply_audio(self):
+        """O som sai de UM monitor so (o escolhido; se nao houver, o primeiro)."""
+        keys = [w.key for w in self.wallpapers]
+        ak = self.cfg.get("audio_monitor")
+        target = ak if ak in keys else (keys[0] if keys else None)
+        for w in self.wallpapers:
+            w.audio.setMuted(bool(self.cfg["muted"]) or w.key != target)
+            w.audio.setVolume(self.cfg["volume"] / 100)
+
+    # ---- monitores e janelas
+    def desired(self):
+        mons = list_monitors_info()
+        want = {}
+        for m in mons:
+            p = effective_video(self.cfg, m["key"])
+            if p and Path(p).exists():
+                want[m["key"]] = (m["rect"], p)
+        return mons, want
+
+    def needs_sync(self):
+        mons, want = self.desired()
+        sig = tuple((m["key"], m["rect"]) for m in mons)
+        return sig != self.mon_sig or set(want) != {w.key for w in self.wallpapers}
+
+    def sync(self):
+        """Faz as janelas refletirem a configuracao: cria, move, troca de video ou remove."""
+        mons, want = self.desired()
+        self.mon_sig = tuple((m["key"], m["rect"]) for m in mons)
+        if not want:
+            log("nada para tocar nos monitores; encerrando player")
+            self.quit()
+            return
+        keep = []
+        for w in self.wallpapers:
+            wanted = want.get(w.key)
+            if wanted is None:
+                log(f"removendo janela do monitor {w.key}")
                 w.stop()
+                continue
+            rect, path = wanted
+            if not w.alive():
+                log(f"janela do monitor {w.key} destruida; sera recriada")
+                w.stop()
+                continue
+            if rect != w.mon_rect:
+                w.move_to(rect)
+            if path != w.path:
+                w.set_video(path)
+            keep.append(w)
+        self.wallpapers = keep
+        have = {w.key for w in keep}
+        log(f"monitores: {[(m['key'], m['rect']) for m in mons]}")
+        for m in mons:
+            if m["key"] in want and m["key"] not in have:
+                rect, path = want[m["key"]]
+                w = ScreenWallpaper(m["key"], rect, path, True, self.cfg["volume"],
+                                    self.cfg["fill"], self.saved_pos.pop(m["key"], 0))
+                try:
+                    w.start()
+                    self.wallpapers.append(w)
+                except Exception:
+                    log(f"monitor {m['key']} falhou:\n" + traceback.format_exc())
+                    w.stop()
         if not self.wallpapers:
             raise RuntimeError("nenhum monitor pode receber o wallpaper")
-        self.wallpapers[0].audio.setMuted(self.cfg["muted"])
-        self.current = path
-        self.last_pos = -1
+        order = {m["key"]: i for i, m in enumerate(mons)}
+        self.wallpapers.sort(key=lambda w: order.get(w.key, 99))
+        self.apply_audio()
+        self.last_p = -1
         self.stuck = 0
 
-    def safe_build(self, path, keep_position=False, pos=None):
-        """Recria o wallpaper; se o desktop ainda nao estiver pronto, tenta de novo em 2s."""
-        if pos is None:
-            pos = 0
-            if keep_position and self.wallpapers:
-                try:
-                    pos = int(self.wallpapers[0].player.position())
-                except Exception:
-                    pos = 0
+    def safe_sync(self):
+        """sync com novas tentativas se o desktop ainda nao estiver pronto."""
+        self.last_sync_try = time.time()
         try:
-            self.build(path, pos=pos)
-            self.pending = None
+            self.sync()
+            self.pending = False
             self.fail_count = 0
         except Exception:
             self.fail_count += 1
-            log(f"falha ao montar wallpaper (tentativa {self.fail_count}):\n" + traceback.format_exc())
-            self.stop_walls()
-            self.current = None
+            log(f"falha ao sincronizar (tentativa {self.fail_count}):\n" + traceback.format_exc())
             if self.fail_count >= 6:
                 raise
-            self.pending = (path, pos)
+            self.pending = True
             self.retry_at = time.time() + 2
 
     def stop_walls(self):
@@ -523,8 +621,31 @@ class PlayerApp:
             w.stop()
         self.wallpapers = []
 
+    def hard_rebuild(self):
+        """Ultimo recurso: destroi e recria as janelas (limitado a 6 por minuto)."""
+        now = time.time()
+        self.hard_times = [t for t in self.hard_times if now - t < 60]
+        if len(self.hard_times) >= 6:
+            log("muitas recriacoes em 1 minuto; ignorando")
+            return
+        self.hard_times.append(now)
+        for w in self.wallpapers:
+            try:
+                self.saved_pos[w.key] = int(w.player.position())
+            except Exception:
+                pass
+        self.stop_walls()
+        self.safe_sync()
+
+    def quit(self):
+        self.timer.stop()
+        self.stop_walls()
+        QApplication.quit()
+
+    # ---- saude
     def check_frozen(self):
-        """Se o video diz que toca mas a posicao nao anda por ~6s, recria."""
+        """Posicao do video parada por ~6s: tenta, nesta ordem, reiniciar a reproducao,
+        reencaixar e so por ultimo recriar."""
         if not self.wallpapers:
             return False
         try:
@@ -533,63 +654,70 @@ class PlayerApp:
             pos = int(p.position())
         except Exception:
             return False
-        if playing and pos == self.last_pos:
+        if playing and pos == self.last_p:
             self.stuck += 1
         else:
             self.stuck = 0
-        self.last_pos = pos
-        if self.stuck >= 3:
-            log("video congelado (posicao parada); recriando")
-            self.stuck = 0
-            self.rebuild()
-            return True
-        return False
+        self.last_p = pos
+        if self.stuck < 3:
+            return False
+        self.stuck = 0
+        now = time.time()
+        self.freezes = [t for t in self.freezes if now - t < 120]
+        self.freezes.append(now)
+        n = len(self.freezes)
+        if n == 1:
+            log("video parado; reiniciando a reproducao")
+            for w in self.wallpapers:
+                w.player.pause()
+                w.player.play()
+        elif n == 2:
+            log("video parado de novo; reencaixando")
+            self.refresh_windows()
+        else:
+            log("video parado pela 3a vez; recriando janelas")
+            self.freezes = []
+            self.hard_rebuild()
+        return True
+
+    def refresh_windows(self):
+        for w in self.wallpapers:
+            try:
+                w.repair()
+            except Exception:
+                log("repair falhou; recriando:\n" + traceback.format_exc())
+                self.hard_rebuild()
+                return
 
     def after_fullscreen(self):
         try:
-            if self.in_fs:
-                return  # voltou para tela cheia; espera sair de novo
-            if not self.wallpapers or not self.current:
+            if self.in_fs or not self.wallpapers:
                 return
-            log("recriando wallpaper depois da tela cheia")
-            self.safe_build(self.current, keep_position=True)
+            log("renovando wallpaper depois da tela cheia")
+            self.refresh_windows()
         except Exception:
             log("ERRO apos tela cheia:\n" + traceback.format_exc())
 
-    def fix_all(self, force):
-        if not force and self.check_frozen():
+    def fix_all(self):
+        if self.check_frozen():
             return
         if not all(w.alive() for w in self.wallpapers):
             log("janela/desktop destruido; recriando")
-            self.rebuild()
+            self.hard_rebuild()
             return
         for w in self.wallpapers:
-            if force or not w.attached():
-                if not force:
-                    log("wallpaper desencaixado; reencaixando")
+            if not w.attached():
+                log("wallpaper desencaixado; reencaixando")
                 try:
                     w.repair()
                 except Exception:
                     log("repair falhou; recriando:\n" + traceback.format_exc())
-                    self.rebuild()
+                    self.hard_rebuild()
                     return
-            elif w.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            elif w.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and not self.paused:
                 w.player.play()
 
-    def rebuild(self):
-        now = time.time()
-        self.rebuilds = [t for t in self.rebuilds if now - t < 60]
-        if len(self.rebuilds) >= 6:
-            log("muitas recriacoes em 1 minuto; ignorando")
-            return
-        self.rebuilds.append(now)
-        self.safe_build(self.current, keep_position=True)
-
-    def quit(self):
-        self.timer.stop()
-        self.stop_walls()
-        QApplication.quit()
-
+    # ---- ciclo principal
     def tick(self):
         self.n += 1
         now_t = time.time()
@@ -602,19 +730,16 @@ class PlayerApp:
             if self.n % 2 == 0 or self.n == 1:
                 self.heartbeat()
             self.reload_cfg()
-            if not self.cfg.get("active") or not self.cfg.get("current"):
+            if not self.cfg.get("active"):
                 return self.quit()
-            path = self.cfg["current"]
-            if not Path(path).exists():
-                log("video nao existe: " + path)
-                return self.quit()
+
             if self.pending:
                 if time.time() >= self.retry_at:
-                    p, pos = self.pending
-                    self.safe_build(p, pos=pos)
+                    self.safe_sync()
                 return
-            if path != self.current:
-                self.safe_build(path)
+            if self.cfg_dirty:
+                self.cfg_dirty = False
+                self.safe_sync()
                 return
 
             # --- tela cheia com debounce: entra apos ~1s seguido, sai apos ~1,5s sem
@@ -641,20 +766,18 @@ class PlayerApp:
                     QTimer.singleShot(700, self.after_fullscreen)
                 else:
                     log(f"tela cheia curta ({dur:.1f}s); ignorada")
-                    if was_paused:
-                        for w in self.wallpapers:
-                            w.player.play()
+                if was_paused:
+                    for w in self.wallpapers:
+                        w.player.play()
             if self.in_fs:
                 return  # em tela cheia nao mexe em nada (o video segue tocando)
+
             if self.n % 4 == 0:
-                try:
-                    if self.mon_sig is not None and tuple(list_monitors()) != self.mon_sig:
-                        log("monitores mudaram; recriando")
-                        self.rebuild()
-                        return
-                except Exception:
-                    pass
-                self.fix_all(force=False)
+                if time.time() - self.last_sync_try >= 5 and self.needs_sync():
+                    log("monitores/videos mudaram; sincronizando")
+                    self.safe_sync()
+                    return
+                self.fix_all()
         except Exception:
             log("ERRO no player:\n" + traceback.format_exc())
             self.timer.stop()
@@ -754,9 +877,10 @@ class MainWindow(QMainWindow):
         self.proc_started = 0.0
         self.starts = []
         self.cfg = self.load_config()
+        self.monitors = list_monitors_info()
         self.build_ui()
         self.build_tray()
-        self.refresh_list()
+        self.refresh_monitors()
 
         self.guard = QTimer(self)
         self.guard.timeout.connect(self.guard_tick)
@@ -768,7 +892,7 @@ class MainWindow(QMainWindow):
             self.refresh_autostart_path()
         except Exception:
             log("refresh_autostart_path falhou:\n" + traceback.format_exc())
-        if self.cfg.get("active") and self.cfg.get("current"):
+        if self.cfg.get("active") and self.has_work():
             if start_hidden:
                 # abriu junto com o Windows: espera a area de trabalho ficar pronta
                 log("inicio automatico: aguardando o Windows terminar de carregar")
@@ -795,6 +919,52 @@ class MainWindow(QMainWindow):
 
     def save_config(self):
         write_cfg(self.cfg)
+
+    # ---- monitores
+    def has_work(self):
+        """True se algum monitor tem um video para tocar."""
+        try:
+            for m in list_monitors_info():
+                v = effective_video(self.cfg, m["key"])
+                if v and Path(v).exists():
+                    return True
+            return False
+        except Exception:
+            return bool(self.cfg.get("current"))
+
+    def target_key(self):
+        """None = todos os monitores; senao a chave do monitor escolhido."""
+        k = self.cmb_target.currentData()
+        return None if k in (None, "*") else k
+
+    def refresh_monitors(self):
+        self.monitors = list_monitors_info()
+        t_key = self.cmb_target.currentData() if self.cmb_target.count() else "*"
+        a_key = self.cfg.get("audio_monitor")
+        for cmb in (self.cmb_target, self.cmb_audio):
+            cmb.blockSignals(True)
+            cmb.clear()
+        self.cmb_target.addItem("Todos os monitores", "*")
+        for i, m in enumerate(self.monitors):
+            self.cmb_target.addItem(monitor_label(m, i), m["key"])
+            self.cmb_audio.addItem(monitor_label(m, i), m["key"])
+        self.cmb_target.setCurrentIndex(max(0, self.cmb_target.findData(t_key)))
+        self.cmb_audio.setCurrentIndex(max(0, self.cmb_audio.findData(a_key)))
+        for cmb in (self.cmb_target, self.cmb_audio):
+            cmb.blockSignals(False)
+        self.cmb_audio.setEnabled(len(self.monitors) > 1)
+        self.refresh_list()
+
+    def on_audio_monitor(self, *_):
+        self.cfg["audio_monitor"] = self.cmb_audio.currentData()
+        self.save_config()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        try:
+            self.refresh_monitors()
+        except Exception:
+            log("refresh_monitors falhou:\n" + traceback.format_exc())
 
     # ---- processo do player
     def player_alive(self):
@@ -875,13 +1045,16 @@ class MainWindow(QMainWindow):
         try:
             if self.boot_wait:
                 return
-            if not self.cfg.get("active") or not self.cfg.get("current"):
+            if not self.cfg.get("active") or not self.has_work():
                 return
             if self.player_alive():
                 hb = self.read_heartbeat()
-                ref = max(hb[1] if hb else 0, self.proc_started)
-                if time.time() - ref > 25:
-                    log("player sem sinal ha 25s (travado); reiniciando")
+                hb_ok = bool(hb) and hb[1] >= self.proc_started
+                ref = max(hb[1] if hb_ok else 0, self.proc_started)
+                # 1a partida (extracao do .exe + antivirus) pode demorar; depois, 40s sem sinal = travado
+                limit = 40 if hb_ok else 90
+                if time.time() - ref > limit:
+                    log(f"player sem sinal ha {limit}s (travado); reiniciando")
                     self.kill_player()
                 else:
                     if time.time() - self.proc_started > 60:
@@ -929,6 +1102,17 @@ class MainWindow(QMainWindow):
         row.addWidget(b_add); row.addWidget(b_rm)
         lay.addLayout(row)
 
+        trow = QHBoxLayout()
+        trow.addWidget(QLabel("Aplicar em:"))
+        self.cmb_target = QComboBox()
+        trow.addWidget(self.cmb_target, 1)
+        b_ref = QPushButton("↻")
+        b_ref.setToolTip("Atualizar a lista de monitores")
+        b_ref.setFixedWidth(36)
+        b_ref.clicked.connect(self.refresh_monitors)
+        trow.addWidget(b_ref)
+        lay.addLayout(trow)
+
         row = QHBoxLayout()
         b_set = QPushButton("▶ Definir como papel de parede")
         b_set.clicked.connect(self.set_selected)
@@ -948,6 +1132,13 @@ class MainWindow(QMainWindow):
         self.chk_mute.setChecked(self.cfg["muted"])
         self.chk_mute.toggled.connect(self.on_audio)
         lay.addWidget(self.chk_mute)
+
+        arow = QHBoxLayout()
+        arow.addWidget(QLabel("Som sai do:"))
+        self.cmb_audio = QComboBox()
+        self.cmb_audio.currentIndexChanged.connect(self.on_audio_monitor)
+        arow.addWidget(self.cmb_audio, 1)
+        lay.addLayout(arow)
 
         vrow = QHBoxLayout()
         vrow.addWidget(QLabel("Volume"))
@@ -1021,16 +1212,28 @@ class MainWindow(QMainWindow):
     # ---- biblioteca
     def refresh_list(self):
         active = bool(self.cfg.get("active"))
+        used = {}      # video -> numeros dos monitores que o usam
+        lines = []
+        for i, m in enumerate(self.monitors):
+            v = effective_video(self.cfg, m["key"]) if active else None
+            if v:
+                used.setdefault(v, []).append(i + 1)
+            lines.append(f"Monitor {i + 1}: {Path(v).name if v else 'desligado'}")
         self.list.clear()
         for f in sorted(LIB_DIR.iterdir()):
             if f.is_file():
-                mark = "● " if active and str(f) == self.cfg.get("current") else "   "
-                it = QListWidgetItem(mark + f.name)
+                nums = used.get(str(f))
+                label = ("● " if nums else "   ") + f.name
+                if nums and len(self.monitors) > 1:
+                    label += "   (Monitor " + ", ".join(str(n) for n in nums) + ")"
+                it = QListWidgetItem(label)
                 it.setData(Qt.UserRole, str(f))
                 self.list.addItem(it)
-        self.status.setText(
-            f"Ativo: {Path(self.cfg['current']).name}" if active and self.cfg.get("current")
-            else "Wallpaper animado desativado")
+        if active and used:
+            self.status.setText(" | ".join(lines) if len(self.monitors) > 1
+                                else f"Ativo: {lines[0].split(': ', 1)[1]}")
+        else:
+            self.status.setText("Wallpaper animado desativado")
 
     def add_video(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Escolha vídeo(s)", "", VIDEO_EXTS)
@@ -1047,8 +1250,21 @@ class MainWindow(QMainWindow):
         path = it.data(Qt.UserRole)
         if QMessageBox.question(self, "Remover", f"Remover {Path(path).name} da biblioteca?") != QMessageBox.Yes:
             return
-        if path == self.cfg.get("current"):
-            self.deactivate()
+        changed = False
+        if self.cfg.get("current") == path:
+            self.cfg["current"] = None
+            changed = True
+        mp = dict(self.cfg.get("monitors") or {})
+        for k, v in list(mp.items()):
+            if v == path:
+                mp[k] = ""
+                changed = True
+        if changed:
+            self.cfg["monitors"] = mp
+            if not self.has_work():
+                self.cfg["active"] = False
+            self.save_config()
+            self.refresh_list()
             time.sleep(1.2)  # deixa o player soltar o arquivo
         try:
             os.remove(path)
@@ -1067,14 +1283,30 @@ class MainWindow(QMainWindow):
     def activate(self, path):
         if not Path(path).exists():
             return
-        self.cfg["current"], self.cfg["active"] = path, True
+        key = self.target_key()
+        if key is None:                     # todos os monitores: mesmo video
+            self.cfg["current"] = path
+            self.cfg["monitors"] = {}
+        else:                               # so o monitor escolhido
+            mp = dict(self.cfg.get("monitors") or {})
+            mp[key] = path
+            self.cfg["monitors"] = mp
+        self.cfg["active"] = True
         self.save_config()
         self.start_player()  # se ja estiver rodando, ele troca de video sozinho
         self.refresh_list()
 
     def deactivate(self):
-        self.cfg["active"] = False
-        self.save_config()  # o player ve e encerra em ate ~1s
+        key = self.target_key()
+        if key is None:
+            self.cfg["active"] = False
+        else:
+            mp = dict(self.cfg.get("monitors") or {})
+            mp[key] = ""                    # desliga so este monitor
+            self.cfg["monitors"] = mp
+            if not self.has_work():
+                self.cfg["active"] = False
+        self.save_config()  # o player ve e ajusta/encerra em ate ~1s
         self.refresh_list()
 
     def on_audio(self, *_):
